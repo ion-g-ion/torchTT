@@ -12,6 +12,11 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         backend: [platform-default]
         exclude:
+          # Ubuntu 26.04 has no setup-python builds for Python 3.8 or 3.9.
+          - os: ubuntu-latest
+            python-version: "3.8"
+          - os: ubuntu-latest
+            python-version: "3.9"
           # Temporarily disabled: macOS/Python 3.15 segfaults in _Py_Finalize
           # after pytest. Re-enable once this combination exits cleanly.
           - os: macos-latest
@@ -22,6 +27,12 @@ jobs:
           - os: macos-latest
             python-version: "3.9"
         include:
+          - os: ubuntu-24.04
+            python-version: "3.8"
+            backend: platform-default
+          - os: ubuntu-24.04
+            python-version: "3.9"
+            backend: platform-default
           - os: macos-15-intel
             python-version: "3.8"
           - os: macos-15-intel
