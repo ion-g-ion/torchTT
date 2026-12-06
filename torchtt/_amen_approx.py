@@ -3,7 +3,7 @@ AMEN approximation skeleton for tensor computations.
 """
 import torch as tn
 import torchtt
-from torchtt._decomposition import QR, SVD, rl_orthogonal
+from torchtt._decomposition import QR, SVD, rl_orthogonal, _bond_limit, _randn
 import numpy as np
 import datetime
 import opt_einsum as oe
@@ -22,6 +22,49 @@ def _rank_chop_torch(s, eps):
     r = int(tn.argmax((sc < eps**2).to(tn.int64)).item())
     r = r if r > 0 else 1
     return s.numel() if sc[-1] > eps**2 else r
+
+
+class AmenParameters:
+    """
+    The parameters of an :func:`amen_approx` run. The skeleton builds them from its arguments and looks them up at
+    every use, so :meth:`AmenCallbacks.update_parameters` can change them while the run is going.
+
+    Attributes:
+        nswp (int): the maximum number of sweeps.
+        eps (float): the tolerance.
+        rmax (int or list[int]): the maximum rank kept by the truncation (a list gives one limit per rank).
+        rank_cap (int or list[int]): hard limit of the rank, enrichment included (None for no limit).
+        kickrank (int): the rank of the residual, which is also the enrichment rank. The residual keeps the rank
+            it has, so a change can lower it but not raise it.
+        kick2 (int): additional random enrichment of the residual.
+    """
+
+    __slots__ = ('nswp', 'eps', 'rmax', 'rank_cap', 'kickrank', 'kick2')
+
+    def __init__(self, nswp, eps, rmax, rank_cap, kickrank, kick2):
+        self.nswp = nswp
+        self.eps = eps
+        self.rmax = rmax
+        self.rank_cap = rank_cap
+        self.kickrank = kickrank
+        self.kick2 = kick2
+
+    def __repr__(self):
+        return 'AmenParameters(' + ', '.join('%s=%r' % (name, getattr(self, name)) for name in self.__slots__) + ')'
+
+    def _check(self):
+        """Reject values the method cannot run with."""
+        if self.kickrank < 1:
+            raise ValueError('The enrichment rank `kickrank` has to be at least 1 (got %r).' % (self.kickrank,))
+        if self.kick2 < 0:
+            raise ValueError('`kick2` has to be at least 0 (got %r).' % (self.kick2,))
+        _check_rank_limit('rmax', self.rmax)
+        _check_rank_limit('rank_cap', self.rank_cap)
+
+
+def _check_rank_limit(name, limit):
+    if limit is not None and min(limit if isinstance(limit, (list, tuple)) else [limit]) < 1:
+        raise ValueError('`%s` has to be at least 1 (got %r).' % (name, limit))
 
 
 class AmenCallbacks:
@@ -58,9 +101,39 @@ class AmenCallbacks:
         """Optional hook to execute before left-to-right core orthogonalization"""
         pass
 
+    def before_step(self, k, direction, state_dict, x_cores, z_cores, swp, last):
+        """
+        Optional event before the step at the core ``k`` (``direction`` is ``'rl'`` or ``'lr'``).
+        Return False to end the run before the step.
+        """
+        return None
+
+    def after_step(self, k, direction, state_dict, x_cores, z_cores, swp, last, dx):
+        """
+        Optional event after the step at the core ``k``. ``dx`` is the relative change of the core
+        (None in the right-to-left half). Return False to end the run.
+        """
+        return None
+
+    def after_sweep(self, state_dict, x_cores, z_cores, swp, last, max_dx, converged):
+        """
+        Optional event after a sweep. Return False to end the run, True to continue with a regular
+        sweep although ``converged`` (it would otherwise be followed by the closing sweep).
+        """
+        return None
+
+    def update_parameters(self, params):
+        """
+        Optional: change the parameters of the run (:class:`AmenParameters`) in place. It is called before every
+        step (after ``before_step``) and at the end of every sweep, before the convergence test and after
+        ``after_sweep``.
+        """
+        pass
+
 
 def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
-                nswp=22, eps=1e-10, rmax=1024, kickrank=4, kick2=0, verbose=False, callback=None):
+                nswp=22, eps=1e-10, rmax=1024, kickrank=4, kick2=0, verbose=False, callback=None,
+                rank_cap=None, generator=None):
     """
     General Alternating Minimal Energy (AMEN) approximation algorithm.
 
@@ -85,15 +158,27 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
             convergence metric for that sweep (float). If it returns ``False`` the sweeping is
             stopped early; any other return value continues. Useful for logging or custom stopping
             criteria. Defaults to None.
+        rank_cap (list[int] or int, optional): hard limit of the rank that includes the enrichment (``rmax``
+            only limits the truncation). Defaults to None (no limit).
+        generator (torch.Generator, optional): source of the random numbers (the global random stream if
+            None). Defaults to None.
     """
     dtype = x_cores[0].dtype
     device = x_cores[0].device
 
-    if isinstance(rmax, int):
-        rmax = [1] + (d-1) * [rmax] + [1]
+    # the arguments as an object the callbacks can change during the run
+    params = AmenParameters(nswp=nswp, eps=eps, rmax=rmax, rank_cap=rank_cap, kickrank=kickrank, kick2=kick2)
+    params._check()
 
-    z_tt = torchtt.random([(m, n) for m, n in zip(M, N)], rz, dtype, device=device)
-    z_cores = [tn.reshape(c, [c.shape[0], -1, c.shape[-1]]) for c in z_tt.cores]
+    def update_parameters():
+        callbacks.update_parameters(params)
+        params._check()
+
+    if generator is None:
+        z_tt_cores = torchtt.random([(m, n) for m, n in zip(M, N)], rz, dtype, device=device).cores
+    else:
+        z_tt_cores = [_randn([rz[i], M[i], N[i], rz[i+1]], dtype, device, generator) for i in range(d)]
+    z_cores = [tn.reshape(c, [c.shape[0], -1, c.shape[-1]]) for c in z_tt_cores]
     z_cores, rz = rl_orthogonal(z_cores, rz, False)
     z_cores = [tn.reshape(c, [c.shape[0], m, -1, c.shape[-1]]) for c, m in zip(z_cores, M)]
 
@@ -102,22 +187,29 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
     state_dict['normx'] = normx
 
     if verbose:
-        print('Starting AMEn approximation with:\n\tepsilon: %g\n\tsweeps: %d\n' % (eps, nswp))
+        print('Starting AMEn approximation with:\n\tepsilon: %g\n\tsweeps: %d\n' % (params.eps, params.nswp))
 
-    for swp in range(nswp):
+    stop = False
+    swp = 0
+    while swp < params.nswp:
         if verbose:
             print('\nStarting sweep %d %s...' % (swp+1, "(last one) " if last else ""))
             tme_sweep = datetime.datetime.now()
 
         # ---------------- Right-to-Left Sweep ----------------
         for k in range(d-1, 0, -1):
+            if callbacks.before_step(k, 'rl', state_dict, x_cores, z_cores, swp, last) is False:
+                stop = True
+                break
+            update_parameters()
+
             if not last:
                 if swp > 0:
                     cz_new = callbacks.compute_z_bck(k, state_dict, x_cores, z_cores)
                     _, _, vz = SVD(tn.reshape(cz_new, [cz_new.shape[0], -1]))
-                    cz_new = vz[:min(kickrank, vz.shape[0]), :].t()
+                    cz_new = vz[:min(params.kickrank, vz.shape[0]), :].t()
                     if k < d-1:
-                        cz_new = tn.cat((cz_new, tn.randn((cz_new.shape[0], kick2), dtype=dtype, device=device)), 1)
+                        cz_new = tn.cat((cz_new, _randn((cz_new.shape[0], params.kick2), dtype, device, generator)), 1)
                 else:
                     cz_new = tn.reshape(z_cores[k], [rz[k], -1]).t()
 
@@ -154,10 +246,22 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
 
             callbacks.update_phis_bck(k, state_dict, x_cores, z_cores, swp, last)
 
+            if callbacks.after_step(k, 'rl', state_dict, x_cores, z_cores, swp, last, None) is False:
+                stop = True
+                break
+
+        if stop:
+            break
+
         max_dx = 0
 
         # ---------------- Left-to-Right Sweep ----------------
         for k in range(d):
+            if callbacks.before_step(k, 'lr', state_dict, x_cores, z_cores, swp, last) is False:
+                stop = True
+                break
+            update_parameters()
+
             if verbose:
                 print('\tCore', k)
             previous_solution = x_cores[k]
@@ -174,10 +278,13 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
 
             solution_now = tn.reshape(solution_now, [rx[k]*M[k]*N[k], rx[k+1]])
 
+            rank_cap = _bond_limit(params.rank_cap, k+1)
             if k < d-1:
                 u, s, v = SVD(solution_now)
-                r = _rank_chop_torch(s, norm_solution * eps / (d**(0.5 if last else 1.5)))
-                r = min([r, tn.numel(s), rmax[k+1]])
+                r = _rank_chop_torch(s, norm_solution * params.eps / (d**(0.5 if last else 1.5)))
+                r = min([r, tn.numel(s), _bond_limit(params.rmax, k+1)])
+                if rank_cap is not None:
+                    r = min(r, rank_cap)
             else:
                 u, v = QR(solution_now)
                 r = u.shape[1]
@@ -195,9 +302,9 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
             if not last:
                 cz_new = callbacks.compute_z_fwd(k, state_dict, x_cores, z_cores, u, v)
                 uz, _, _ = SVD(tn.reshape(cz_new, [rz[k]*M[k]*N[k], rz[k+1]]))
-                cz_new = uz[:, :min(kickrank, uz.shape[1])]
+                cz_new = uz[:, :min(params.kickrank, uz.shape[1])]
                 if k < d-1:
-                    cz_new = tn.cat((cz_new, tn.randn((cz_new.shape[0], kick2), dtype=dtype, device=device)), 1)
+                    cz_new = tn.cat((cz_new, _randn((cz_new.shape[0], params.kick2), dtype, device, generator)), 1)
 
                 qz, _ = QR(cz_new)
                 rz[k+1] = qz.shape[1]
@@ -206,9 +313,16 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
             if k < d-1:
                 callbacks.pre_orthogonalize_fwd(k, state_dict, x_cores, z_cores, swp, last, v)
 
-                if not last:
+                # with a hard rank limit the enrichment only gets the room the truncation left
+                n_room = None if rank_cap is None else rank_cap - u.shape[1]
+                if not last and (n_room is None or n_room > 0):
                     uk = callbacks.compute_enrichment(k, state_dict, x_cores, z_cores, u, v)
-                    u, Rmat = QR(tn.cat((u, tn.reshape(uk, [u.shape[0], -1])), 1))
+                    uk = tn.reshape(uk, [u.shape[0], -1])
+                    if n_room is not None and uk.shape[1] > n_room:
+                        # keep the dominant directions of the enrichment
+                        uk_u, uk_s, _ = SVD(uk)
+                        uk = uk_u[:, :n_room] * uk_s[:n_room][None, :]
+                    u, Rmat = QR(tn.cat((u, uk), 1))
                     r_add = uk.shape[-1]
                     v = tn.cat((v, tn.zeros([rx[k+1], r_add], dtype=dtype, device=device)), 1)
                     v = v @ Rmat.t()
@@ -229,6 +343,13 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
             else:
                 x_cores[k] = tn.reshape((u * s[:r][None, :]) @ v[:r, :].t(), [rx[k], M[k], N[k], rx[k+1]])
 
+            if callbacks.after_step(k, 'lr', state_dict, x_cores, z_cores, swp, last, dx) is False:
+                stop = True
+                break
+
+        if stop:
+            break
+
         if verbose:
             print('Solution rank is', rx)
             print('Maxdx ', max_dx)
@@ -245,10 +366,19 @@ def amen_approx(M, N, d, x_cores, rx, rz, state_dict, callbacks: AmenCallbacks,
                     print('Callback requested an early stop.')
                 break
 
+        update_parameters()
+        converged = bool(max_dx < params.eps)
+        control = callbacks.after_sweep(state_dict, x_cores, z_cores, swp, last, max_dx, converged)
+        if control is False:
+            break
+        update_parameters()
+
         if last:
             break
 
-        if max_dx < eps:
+        if converged and control is not True:
             last = True
+
+        swp += 1
 
     return x_cores, rx

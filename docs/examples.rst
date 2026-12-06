@@ -32,7 +32,9 @@ Cross Interpolation
    :maxdepth: 1
 
    ../examples/cross_interpolation.ipynb
+   ../examples/cross_hooks.ipynb
    ../examples/basis.ipynb
+   ../examples/shear_interpolation.ipynb
 
 Neural Networks
 ---------------

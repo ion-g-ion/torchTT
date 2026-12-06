@@ -226,6 +226,88 @@ class TT():
             raise NotImplementedError(
                 "Function only implemented for torch tensors, numpy arrays, list of cores as torch tensors and None.")
 
+    @staticmethod
+    def interpolate(function, x=None, shape=None, method='dmrg', eps=1e-9, nswp=20, rmax=sys.maxsize, rank_cap=None,
+                    kick=2, kick2=0, start=None, dtype=tn.float64, device=None, vectorized=True, hooks=None,
+                    sampler=None, round=True, generator=None, verbose=False):
+        """
+        Compute a TT tensor from a function with cross interpolation: only some of the entries are evaluated.
+
+        The tensor is given in one of two ways:
+
+        * ``x``: the function is applied to the entries of one or more TT tensors (the arguments), for example the tensors returned by :func:`torchtt.meshgrid`.
+          For one argument tensor the function receives the vector of argument values, for a list of `m` argument tensors a matrix of shape `n x m`.
+        * ``shape``: the function receives the integer multi-indices of the entries as the rows of an integer matrix of shape `n x d`.
+
+        In both cases the function returns the `n` values.
+
+        Two methods are available: ``'dmrg'`` updates two neighbouring cores at a time from a two-site block of function values, ``'amen'`` updates one core at a time and enriches it using samples of the residual.
+        See :ref:`interpolation-methods-label` for the tradeoffs.
+        The same implementation runs behind :func:`torchtt.interpolate.function_interpolate` and :func:`torchtt.interpolate.dmrg_cross`, which return the result without rounding.
+
+        A run can be observed and steered with hooks (see :class:`torchtt.interpolate.Hook`): they are called before and after every step and sweep and for every block of function values, can change the settings and can end the run or keep it going.
+        The way a block of values is obtained can be replaced with a sampler (see :class:`torchtt.interpolate.Sampler`).
+
+        The iteration stops when the largest relative change of the approximation during a sweep is below ``eps``.
+        This measures how much the approximation moved and does not bound the error.
+        The hook :class:`torchtt.interpolate.Validate` measures the error on additional entries and can take over the stopping.
+
+        Examples:
+
+            .. code-block:: python
+
+                import torchtt
+                import torch
+
+                # function of several variables on a grid
+                xs = torchtt.meshgrid([torch.linspace(0, 1, 32, dtype=torch.float64)] * 4)
+                y = torchtt.TT.interpolate(lambda v: 1 / (1 + v.sum(1)), xs, eps=1e-8, method='amen')
+
+                # elementwise function of one TT tensor
+                z = torchtt.TT.interpolate(torch.log, 1 + xs[0] + xs[1], eps=1e-8)
+
+                # function of the indices
+                w = torchtt.TT.interpolate(lambda I: 1 / (2.0 + I.sum(1)), shape=[20] * 4, eps=1e-8)
+
+                # measure the error on 1000 random entries after every sweep and stop when it is below 1e-6
+                check = torchtt.interpolate.Validate(n_points=1000, tol=1e-6)
+                y = torchtt.TT.interpolate(lambda v: 1 / (1 + v.sum(1)), xs, method='amen', hooks=[check])
+                print(check.error)
+
+        Args:
+            function (Callable): the function (see above for how it is called).
+            x (torchtt.TT or list[torchtt.TT], optional): the argument tensor(s). They give the shape and the device of the result. Defaults to None.
+            shape (list[int], optional): the shape of the result if the function takes the indices. Exactly one of ``x`` and ``shape`` has to be given. Defaults to None.
+            method (str, optional): ``'dmrg'`` or ``'amen'``. Defaults to 'dmrg'.
+            eps (float, optional): the relative accuracy. Defaults to 1e-9.
+            nswp (int, optional): the maximum number of sweeps. Defaults to 20.
+            rmax (int or list[int], optional): the maximum rank kept by the truncation (a list gives one limit per rank, `d + 1` entries). During the iterations the enrichment is added on top of it; the returned tensor respects it if ``round`` is used. Defaults to the maximum possible integer.
+            rank_cap (int or list[int], optional): hard limit of the rank during the iterations, enrichment included (a list gives one limit per rank). It bounds the ranks and with them the size of the sampled blocks. None means no hard limit. Defaults to None.
+            kick (int, optional): the enrichment rank. Defaults to 2.
+            kick2 (int, optional): additional random enrichment of the residual (only for ``'amen'``). Defaults to 0.
+            start (torchtt.TT or str, optional): the initial approximation: a TT tensor, None (a random tensor of rank 2) or ``'peak'``, which starts with rank 1 at the entry with the largest absolute value among 400 random entries (they are counted, and drawn from ``generator`` if given). The peak start helps functions that are small on most of the grid. Defaults to None.
+            dtype (torch.dtype, optional): the dtype of the result. Defaults to torch.float64.
+            device (torch.device, optional): the device of the result when ``shape`` is given (with ``x`` the device of the arguments is used). Defaults to None.
+            vectorized (bool, optional): only with ``shape``: if False the function is called once per entry with the `d` indices as separate arguments. Defaults to True.
+            hooks (torchtt.interpolate.Hook or list[torchtt.interpolate.Hook], optional): the hooks, called in the given order. Defaults to None.
+            sampler (torchtt.interpolate.Sampler, optional): fills the blocks of function values (if None every entry of a block is evaluated). Defaults to None.
+            round (bool or float, optional): round the result at the end, which needs no function evaluations: True rounds with the accuracy ``eps`` (the value at the end of the run, if a hook changed it), a number rounds with that accuracy, False returns the result as the iteration leaves it (its ranks include the enrichment). Defaults to True.
+            generator (torch.Generator, optional): source of the random numbers of the run (initial approximation and enrichment). If None the global random stream of `torch` is used. Defaults to None.
+            verbose (bool, optional): display information. Defaults to False.
+
+        Raises:
+            ValueError: Wrong arguments: not exactly one of ``x`` and ``shape``, unknown method, tensors of different shapes, a hook that does not work with the method.
+
+        Returns:
+            torchtt.TT: the result.
+        """
+        from torchtt import interpolate as _interpolation
+
+        return _interpolation._interpolate(function, x=x, shape=shape, method=method, eps=eps, nswp=nswp, rmax=rmax,
+                                           rank_cap=rank_cap, kick=kick, kick2=kick2, start=start, dtype=dtype,
+                                           device=device, vectorized=vectorized, hooks=hooks, sampler=sampler,
+                                           round=round, generator=generator, verbose=verbose)
+
     def cuda(self, device=None):
         """
         Return a torchtt.TT object on the CUDA device by cloning all the cores on the GPU.

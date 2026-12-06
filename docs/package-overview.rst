@@ -178,9 +178,14 @@ All the methods also run on the GPU.
 Choosing an interpolation method
 --------------------------------
 
-:func:`torchtt.interpolate.function_interpolate` approximates a function of one
-or more TT tensors using cross interpolation. Its ``method`` argument selects
-between two algorithms:
+:meth:`torchtt.TT.interpolate` computes a TT tensor from a function using cross
+interpolation, so that only some of the entries are evaluated. The function is
+either applied to the entries of one or more TT tensors (argument ``x``) or
+takes the indices of the entries (argument ``shape``). The older
+:func:`torchtt.interpolate.function_interpolate` and
+:func:`torchtt.interpolate.dmrg_cross` cover the two cases separately. They run
+the same implementation and return the result without the final rounding. The
+``method`` argument selects between two algorithms:
 
 - Prefer trying ``method='amen'`` when function evaluations are expensive or
   mode sizes are large. :term:`AMEn` updates one core at a time and enriches the
@@ -197,11 +202,108 @@ AMEn also evaluates residual samples and may need more sweeps, so fewer samples
 per core update do not guarantee fewer evaluations overall. Compare the total
 evaluation count and achieved accuracy for your problem.
 
-For either method, a useful ``start_tens`` can reduce the work. If the
+For either method, a useful initial approximation (``start``, or ``start_tens``
+in :func:`torchtt.interpolate.function_interpolate`) can reduce the work. If the
 approximation stops improving, consider increasing ``kick`` (rank enrichment),
-``nswp`` (sweep limit), or ``rmax`` if the rank cap has been reached. Check accuracy
+``nswp`` (sweep limit), or ``rmax`` if the rank limit has been reached. Check accuracy
 on additional sample points: ``eps`` controls the iteration and truncation
 criteria, rather than guaranteeing the error over all entries.
+
+``rmax`` limits the rank kept by the truncation. The enrichment is added on top
+of it, so during the iterations the rank can exceed ``rmax`` by the enrichment
+size, and so can the rank of a result that is not rounded. ``rank_cap`` is a hard
+limit that includes the enrichment. It bounds the size of the sampled blocks and
+therefore the number of evaluations per step.
+
+.. _interpolation-hooks-label:
+
+Observing and steering an interpolation
+---------------------------------------
+
+Both methods stop when the largest relative change of the approximation during
+a sweep falls below ``eps``. This shows that the iteration has settled, which is
+not the same as a small error: an iteration can settle on a wrong tensor, and it
+can keep moving slightly although the error is already small. Hooks give access
+to a run of :meth:`torchtt.TT.interpolate` while it is going. A hook is an
+object derived from :class:`torchtt.interpolate.Hook` that overrides some of
+these events:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Event
+     - When it is called
+   * - ``on_start(state)``
+     - Once, before the first sweep.
+   * - ``before_step(state)``
+     - Before every step. ``state.sites`` are the modes of the step and
+       ``state.step_cost`` is the number of evaluations it will ask for.
+   * - ``on_block(state, block, values)``
+     - For every block of function values. It may return other values to use.
+   * - ``after_step(state)``
+     - After every step.
+   * - ``after_sweep(state)``
+     - After every sweep. ``state.change`` is the largest change of the sweep
+       and ``state.converged`` tells if it is below ``eps``.
+   * - ``on_change(state, what)``
+     - When a hook changed the frame of the run (``what == 'frame'``, see
+       ``state.frame`` and :class:`torchtt.functional.ShearSearch`). Stored
+       values are stale then.
+   * - ``on_finish(state)``
+     - Once at the end. ``state.tt()`` is the result.
+
+The ``state`` (:class:`torchtt.interpolate.State`) gives the position of the
+run, the current approximation (``state.tt()``, ``state.ranks``), the number of
+evaluations so far (``state.n_evals``) and the settings. A hook can
+
+* change ``state.settings`` (``eps``, ``nswp``, ``rmax``, ``rank_cap``, ``kick``,
+  ``kick2``); the iterations take them over before every step and at the end
+  of every sweep, so a change acts from the next step on,
+* end the run with ``state.stop()``; in ``before_step`` this happens before the
+  evaluations of the step are spent,
+* call ``state.keep_going()`` in ``after_sweep`` to continue although the change
+  is below ``eps``,
+* evaluate further entries with ``state.evaluate(indices)``.
+
+The following hook ends a run before it exceeds a budget of evaluations:
+
+.. code-block:: python
+
+    class Budget(torchtt.interpolate.Hook):
+        def __init__(self, limit):
+            self.limit = limit
+
+        def before_step(self, state):
+            if state.n_evals + state.step_cost > self.limit:
+                state.stop('budget')
+
+    y = torchtt.TT.interpolate(function, x, method='amen', hooks=[Budget(10**5)])
+
+:class:`torchtt.interpolate.Validate` is a ready-made hook. It measures the
+error on a fixed set of entries after every sweep, and with a tolerance it
+replaces the stopping test: the run ends as soon as the measured error is below
+the tolerance and continues while it is above.
+
+The two methods fire the same events but their steps differ. A step of DMRG
+belongs to two neighbouring modes and asks for one block of kind ``'solution'``
+with two free modes. A step of AMEn belongs to one mode and asks for up to three
+blocks with one free mode: ``'solution'``, ``'residual'`` and ``'enrichment'``.
+When AMEn has converged it adds a closing sweep without enrichment
+(``state.closing``). A hook that only works with one method says so in its
+``methods`` attribute, and a run with the other method refuses to start.
+
+How a block is filled is decided by a sampler
+(:class:`torchtt.interpolate.Sampler`, argument ``sampler``). The default
+evaluates every entry of the block. A sampler derived from it can evaluate only
+some entries (``block.evaluate(entries)``) and reconstruct the rest, for example
+from a low rank approximation of the block.
+
+The notebook :doc:`Observing and steering the cross interpolation <../examples/cross_hooks>`
+shows hooks and a sampler at work: it compares the change with the measured
+error, ends runs at a budget of evaluations, changes a setting when the error
+stalls, plots the evaluated entries of a small tensor and caches evaluated
+entries.
 
 Continuous functions and density estimation
 -------------------------------------------
@@ -211,6 +313,12 @@ for continuous multivariate functions whose expansion coefficients are stored
 in a TT. Contracting the cores with basis values evaluates the function;
 contracting them with basis integrals integrates it. This extends TT compression
 from discrete arrays to continuous function approximation.
+:class:`torchtt.functional.TTFunction` holds the bases, the coefficients and an
+optional chain of shears that changes the coordinates to a frame with lower
+ranks. It is computed from a Python function with cross interpolation and can
+be evaluated, differentiated and integrated. The hook
+:class:`torchtt.functional.ShearSearch` finds the shears while the cross
+interpolation samples the function.
 
 The bases are also used by :class:`torchtt.nn.TTDensityLayer` for probability
 density estimation. See :ref:`functional-label` for the basis API, links to the existing
@@ -257,6 +365,8 @@ The Jacobian is unit upper-triangular, so :math:`\det J = 1` identically. Each :
 
 .. math::
     q_{ij}(t) = \sum_{p=1}^{D_{poly}} \beta_{ij,p} t^p
+
+The transformations are defined in :mod:`torchtt.functional.transforms` and are available from both modules. The layer passes the parameters with every call; a transformation can also store them (``params`` of the constructor), which is how :class:`torchtt.functional.TTFunction` uses them. The shears (``Rank1Shear``, ``TriangularShear``, ``TriangularPolyShear``, ``PlaneShear`` and a ``ComposedTransform`` of them) also have an explicit inverse, ``inverse(z)``, which ``TTFunction`` uses to map frame points back to the original coordinates.
 
 **Sinh-Arcsinh Warp**
 

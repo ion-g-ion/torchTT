@@ -385,3 +385,20 @@ def to_tt(A,N=None,eps=1e-14,rmax=100,is_sparse=False):
         C = v
     cores.append(tn.reshape(C,[r[-2],N[-1],-1]))
     return cores, r
+
+
+def _bond_limit(limit, bond):
+    """The rank limit of one bond: ``limit`` is one number for all the bonds or a list with one entry per rank."""
+    if limit is None:
+        return None
+    return limit[bond] if isinstance(limit, (list, tuple)) else limit
+
+
+def _randn(shape, dtype, device, generator=None):
+    """
+    Normal random numbers. Without a generator they come from the global random stream of `torch`. With a
+    generator they are drawn on the device of the generator and then moved.
+    """
+    if generator is None:
+        return tn.randn(shape, dtype=dtype, device=device)
+    return tn.randn(shape, dtype=dtype, device=generator.device, generator=generator).to(device)
